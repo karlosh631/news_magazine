@@ -15,10 +15,8 @@
 #   - runs one full sync pass across every enabled source
 #   - prunes anything past the 48h retention window
 #   - uploads the log, and fails the run if sources are erroring
-#   - queues the NEXT run, so the five-minute promise does not depend
-#     on GitHub's scheduler keeping it (it does not: the runs of this
-#     workflow came three to five hours apart on a cron that says five
-#     minutes). See "Queue the next run" at the bottom.
+#   - queues the NEXT run after a successful sync, so a failed database
+#     connection does not create an endless chain of failing runs
 # =============================================================
 
 name: Ingest news
@@ -48,29 +46,15 @@ on:
 # Never run two syncs at once — they would race on the same rows and
 # waste requests on every outlet.
 #
-# The group was renamed when the pass was made quick. A run that is
-# already queued is pinned to the commit it was dispatched with, so it
-# keeps running the OLD code - a pass that takes twenty-five minutes
-# and dies in a database storm - however fast the new code is. Putting
-# the new code in its own group lets it start at once instead of
-# waiting behind a pass that is already obsolete.
-#
-# The old group empties itself: every run queues its successor with
-# `ref: main`, so the successor is always the newest code, and the
-# next one lands in this group.
-#
-# `cancel-in-progress` stays FALSE, and that is load-bearing. The
-# heartbeat below queues the next run at the START of this one, so a
-# true here would mean every run cancelling the one that queued it,
-# and no pass would ever finish.
+# Keep queued syncs serialized. A successor is dispatched only after a
+# successful pass; on failure the five-minute schedule is the retry.
 concurrency:
   group: ingest-news-v2
   cancel-in-progress: false
 
 permissions:
   contents: read
-  # The run queues the NEXT run (see "Queue the next run" below). That
-  # is the only thing this permission is for.
+  # Used to queue the next run after a successful sync.
   actions: write
 
 jobs:
@@ -149,76 +133,6 @@ jobs:
     steps:
       - name: Note when this run started
         run: echo "RUN_STARTED=$(date +%s)" >> "$GITHUB_ENV"
-
-      # =============================================================
-      # The heartbeat: this run queues the next one, FIRST.
-      #
-      # WHY THE CRON ALONE IS NOT ENOUGH
-      # --------------------------------
-      # The cron above says five minutes. The runs did not come every
-      # five minutes: on 2026-10-23 they came at 01:49, 06:33 and 11:59
-      # UTC - three to five HOURS apart, on a cron that says five
-      # minutes. GitHub does not promise a schedule's frequency, and a
-      # busy shared runner queue is the usual reason it slips.
-      #
-      # A site whose newest story is five hours old is not a site
-      # anybody comes back to, and the schedule was the reason: nothing
-      # was broken, the work was simply not being asked for.
-      #
-      # So each run dispatches the next one itself, and the dispatch is
-      # immediate - which GitHub does honour, because workflow_dispatch
-      # is one of the two events a GITHUB_TOKEN may trigger. The cron
-      # stays as the backstop: if this chain is ever broken (a cancelled
-      # run, a changed token), the next cron run starts it again.
-      #
-      # WHY IT QUEUES THE NEXT ONE FIRST, NOT LAST
-      # -------------------------------------------
-      # The queue waits for this run to finish, so the gap between two
-      # passes is the length of the pass plus the time the next runner
-      # takes to start. Queuing at the END of the run added the whole
-      # pass to that gap AGAIN, which measured 6m45s to 9m03s between
-      # passes on 2026-10-23.
-      #
-      # Queuing FIRST removes the double count: the next run is already
-      # waiting while this one works, so it starts the moment this one
-      # ends. A pass is about ninety seconds and a runner takes about a
-      # minute to start, so the gap is about THREE MINUTES - which is
-      # the tightest this design can go, and as tight as the publishers
-      # were promised.
-      #
-      # It is also more robust: the successor is queued before the work
-      # starts, so a run that dies half way through still leaves a next
-      # run behind it.
-      # =============================================================
-      - name: Queue the next run
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          WORKFLOW: ingest.yml
-        run: |
-          set +e
-          # Three tries, because this step is the only thing keeping
-          # the chain alive between the cron's own firings. A single
-          # failed POST - a moment of the API being busy, a proxy in
-          # front of it hiccuping - and the site would wait for the
-          # next cron, which has been measured at three to five HOURS
-          # apart. The cron is the backstop; this is the road.
-          for attempt in 1 2 3; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches" \
-              -d '{"ref":"main"}')
-            if [ "$code" = "204" ]; then
-              echo "::notice::The next run is queued. It starts as soon as this one ends."
-              exit 0
-            fi
-            echo "Attempt ${attempt} to queue the next run answered ${code}."
-            sleep 5
-          done
-          echo "::warning::Could not queue the next run (${code}). The cron will start another one when it next fires."
-          exit 0
 
       - uses: actions/checkout@v4
 
@@ -392,4 +306,28 @@ jobs:
             echo "::warning::The almanac pass failed this run. The news sync succeeded; /category/rashifal may be showing an old day."
           fi
           grep -E "PANCHANG_OK=" sync.log || true
+
+      - name: Queue the next run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW: ingest.yml
+        run: |
+          set +e
+          for attempt in 1 2 3; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW}/dispatches" \
+              -d '{"ref":"main"}')
+            if [ "$code" = "204" ]; then
+              echo "::notice::The next run is queued after a successful sync."
+              exit 0
+            fi
+            echo "Attempt ${attempt} to queue the next run answered ${code}."
+            sleep 5
+          done
+          echo "::warning::Could not queue the next run (${code}). The cron will retry."
+          exit 0
 
